@@ -43,29 +43,46 @@ The working folder `d:\Personal Work\Halkhata` is empty, so this is a new projec
 - ⚑A11 A shop can be used during the trial **while its KYC is "pending"**. The platform admin verifies or rejects it, and a rejected or unverified shop cannot pass from trial to paid.
 
 ### Implementation notes (changes made during Phase 1)
-- **Monorepo tool: npm workspaces instead of Nx.** Windows Smart App Control on the dev machine blocks Nx's unsigned native binary. The layout is the same (apps/ + libs/); backend modules live in `apps/api/src/modules/*` instead of `libs/server/*`.
+- **Monorepo tool: npm workspaces instead of Nx.** Windows Smart App Control on the dev machine blocks Nx's unsigned native binary. The layout is the same (apps/ + libs/); backend modules lived in `apps/api/src/modules/*` (superseded by the Phase 2 split below).
 - **Quantity is stored as integer milli-units** (0.25 kg = 250) instead of Decimal128. This is exact and simpler; line totals are computed with BigInt and rounded half-up.
 - **Money in JSON is an integer number of poisha** (e.g. `76000`), not a string. JavaScript numbers are exact up to 2^53, far above the 1-billion-BDT cap per amount.
 - **Password hashing uses argon2id through WebAssembly** (`hash-wasm`), so no native module is needed.
 - **Local RabbitMQ is on host port 5673** (15673 for the UI), because another project uses 5672.
 
+### Implementation notes (Phase 2: split into services)
+- **The owner chose separate services instead of the modular monolith** (§1 now describes this): gateway, shop-service, customer-service and admin-service, each in its own folder, on its own port, with its own database and schemas.
+- **Repository pattern everywhere:** controllers → services (business rules) → repositories (all Mongoose access) → schemas. Services never inject models.
+- Shared backend plumbing moved to `libs/server-core` (no business logic). Event contracts are in `libs/shared/src/events.ts`.
+- Collections in §6 are now split by owner: `users`, `sessions`, `platform_admins` → gateway; shop, customer, catalog, invoice, ledger, payment and idempotency collections → shop-service; `admin_audit_logs` → admin-service. Each service has its own `outbox`.
+
 ---
 
 ## 1. Overall System Architecture
 
-**Decision: modular monolith + separate worker process, one codebase.**
+**Decision (owner, Phase 2): four services behind one gateway, one database per service.**
 
-| Option | Pros | Cons |
+| Service | Port | Database | Owns |
+|---|---|---|---|
+| gateway | 3000 | Halkhata_gateway | users, sessions, OTP (Redis), KYC, platform-admin logins; issues JWTs; routes public traffic |
+| shop-service | 3001 | Halkhata_shop | shops, members, shop customers, products, invoices + revisions, ledger, payments, idempotency, reports |
+| customer-service | 3002 | Halkhata_customer | customer app API; later disputes and the notification inbox |
+| admin-service | 3003 | Halkhata_admin | platform admin API; audit log of admin actions |
+
+Why it stays safe for money: **invoices, the ledger, payments and allocation all live in shop-service**, so every money change is still one local MongoDB transaction (§11). No financial write ever spans two services, so no sagas or distributed transactions are needed.
+
+How services talk:
+1. **Synchronous HTTP** for questions that need an answer now, on `/internal/*` routes protected by a shared `x-service-token` (constant-time compared). The gateway never forwards `/internal` and strips that header from client requests. Examples: shop-service asks the gateway for a user's KYC status before creating a shop; customer-service and admin-service read and change shop data through shop-service.
+2. **Asynchronous events** for facts other services may react to: transactional outbox in the producer's database → relay → RabbitMQ topic exchange `halkhata.events` (routing key = event type) → a durable queue per consumer with a dead-letter queue. Consumers are idempotent. Example: `gateway.user.registered` → shop-service links that person's customer records in every shop.
+
+Authentication: only the gateway issues tokens. Every service verifies the HS256 access token locally with the shared secret (no call to the gateway per request), and checks the actor type (`user` vs `admin`).
+
+Still planned as separate processes: a **notification worker** (consumes `shop.*` events) and a **scheduler** (single leader, Redis lock).
+
+| Trade-off | Accepted cost | Mitigation |
 |---|---|---|
-| **Modular monolith (chosen)** | One deployment, ACID transactions across invoice/ledger/payment, simple debugging, cheap | Needs discipline on module boundaries |
-| Microservices | Each part scales on its own | Financial writes would need distributed transactions/sagas, ~3× ops cost, slower delivery. Not justified at <~50 engineers or before clear hotspots |
-
-Runtime processes (same NestJS code, different entrypoints):
-1. **api**: stateless REST, scaled horizontally behind a load balancer.
-2. **worker**: consumes RabbitMQ (notifications, rollups, webhooks, billing).
-3. **scheduler**: a single active instance (Redis lock) for cron jobs (reminders, subscription renewals, monthly usage billing, reconciliation).
-
-**When to extract a service:** (a) notifications, once SMS/email volume needs its own scaling or deploy cadence (it is already isolated behind the queue, so extraction is easy); (b) analytics/reporting, once heavy aggregations hurt OLTP latency (moves to the warehouse); (c) payments-gateway adapters, if PCI/compliance scope must be separated. Ledger/invoice/payment **stay together** because they share transactions.
+| More moving parts to run | 4 processes + infra locally | `npm run dev` starts all four; `GET /v1/health` on the gateway reports every service |
+| Network hop gateway → service | ~1 ms locally | streaming proxy (no body re-parsing) |
+| Cross-service reads | an HTTP call, can fail | `InternalHttpClient`: 5 s timeout, clear 503/502 errors, request id forwarded for tracing |
 
 ## 2. Architecture Diagram
 
@@ -76,63 +93,54 @@ flowchart LR
     S[Shop PWA]:::fe
     C[Customer PWA]:::fe
   end
-  CDN[CDN / static hosting] --> A & S & C
-  A & S & C -->|HTTPS JSON| LB[Load Balancer / API Gateway<br/>TLS, rate limit]
-  LB --> API1[NestJS API #1]
-  LB --> API2[NestJS API #n]
-  API1 & API2 --> M[(MongoDB Replica Set<br/>P + 2 S)]
-  API1 & API2 --> R[(Redis<br/>cache, rate-limit, OTP, locks)]
-  API1 & API2 -->|outbox relay| Q[[RabbitMQ]]
-  Q --> W[Workers<br/>notify, rollups, webhooks, billing]
-  W --> M
-  W --> SMS[SMS provider adapter]
-  W --> EM[Email adapter SES/SendGrid]
-  W --> PUSH[FCM web push]
-  PG[bKash / SSLCommerz / Stripe] -->|webhooks/IPN| LB
-  API1 --> PG
-  SCH[Scheduler single-leader] --> Q
-  M -. change streams / nightly export .-> DW[(Analytics warehouse<br/>Phase 6-7)]
+  A & S & C -->|HTTPS JSON, one origin| GW[gateway :3000<br/>logins, KYC, JWT, routing]
+  GW -->|/v1/shops/**| SH[shop-service :3001]
+  GW -->|/v1/me/accounts/**| CU[customer-service :3002]
+  GW -->|/v1/admin/**| AD[admin-service :3003]
+  GW --- GDB[(Halkhata_gateway)]
+  GW --- R[(Redis: OTP, rate limits)]
+  SH --- SDB[(Halkhata_shop)]
+  CU --- CDB[(Halkhata_customer)]
+  AD --- ADB[(Halkhata_admin)]
+  SH -->|/internal/users| GW
+  CU -->|/internal/customer-accounts| SH
+  AD -->|/internal/users| GW
+  AD -->|/internal/shops| SH
+  GW -->|outbox: gateway.user.*| Q[[RabbitMQ halkhata.events]]
+  SH -->|outbox: shop.*| Q
+  Q -->|gateway.user.registered| SH
+  Q -.->|shop.* (Phase 4)| W[notification worker]
+  W --> SMS[SMS / Email / Push]
   classDef fe fill:#e8f0ff
 ```
 
 ## 3. The Three Apps & How They Communicate
 
-- All three apps call **one API** under separate route namespaces with separate guards:
-  - `/v1/admin/**`: platform admins only (separate identity collection, mandatory 2FA, optional IP allowlist).
-  - `/v1/shops/:shopId/**`: shop members. Tenant = `shopId` from the path, checked against membership.
-  - `/v1/me/**`: the logged-in customer. Scope = the `shop_customers` links that belong to this user.
-- The apps never talk to each other directly. Cross-app effects (an invoice reaching the customer inbox, a dispute reaching the shop) are **domain events → outbox → RabbitMQ → worker → notifications**.
-- One person can be both a shop owner and a customer (same `users` record). The app they log into picks the context.
+- All three apps call **the gateway only**. Route groups and who answers them:
+  - `/v1/auth/**`, `/v1/admin/auth/**`, `/v1/me` (profile, KYC): the gateway itself.
+  - `/v1/shops/:shopId/**`, `/v1/units`: shop-service. Tenant = `shopId` from the path, checked against membership by `ShopAccessGuard`.
+  - `/v1/me/accounts/**`: customer-service, which asks shop-service for the user's linked accounts; shop-service proves the account belongs to that user before returning anything.
+  - `/v1/admin/**`: admin-service, admin tokens only.
+- The apps never talk to each other directly. Cross-app effects (an invoice reaching the customer inbox, a dispute reaching the shop) are **domain events → outbox → RabbitMQ → consumer**.
+- One person can be both a shop owner and a customer (same `users` record in the gateway). The app they log into picks the context.
 
-## 4. Backend Module Structure (NestJS, Nx monorepo)
+## 4. Backend Structure
 
 ```
 apps/
-  api/            main.ts (HTTP)
-  worker/         main.ts (RabbitMQ consumers)
-  scheduler/      main.ts (cron, leader-locked)
-libs/server/
-  core/           config, logger (pino), tenant-context (AsyncLocalStorage), errors, pagination, idempotency
-  database/       mongoose connection, tenant plugin, transaction helper (withTxn + retry)
-  auth/           users, sessions, OTP, JWT, guards (Roles, ShopMember, Customer, Admin)
-  shops/          shops, settings, members/staff
-  customers/      shop_customers (link, search, credit limit)
-  catalog/        products, categories, units
-  sales/          invoices (create, void), invoice numbering
-  ledger/         ledger_entries, balance posting, allocation, reconciliation   ← the core of the system
-  payments/       payments, gateway abstraction (PaymentProvider interface), webhooks
-  disputes/
-  notifications/  templates, preferences, dispatcher, channel adapters (SmsProvider, EmailProvider, PushProvider)
-  billing/        plans, subscriptions, platform invoices, usage metering
-  reporting/      rollups, report queries
-  admin/          platform dashboards, shop lifecycle
-  audit/
-  events/         outbox, publisher relay, event contracts (versioned)
-libs/shared/
-  contracts/      DTO types + zod/class-validator schemas shared with Angular
-  money/          poisha math, rounding, formatting
+  gateway/            main.ts; modules: auth, admin-auth, users, internal, proxy, events, health
+  shop-service/       modules: shops, customers, catalog, finance, reports, platform (idempotency),
+                      events (outbox relay, user.registered consumer), internal, health; clients/gateway.client.ts
+  customer-service/   modules: accounts, health; clients/shop-service.client.ts
+  admin-service/      modules: kyc, shops, audit, health; clients/gateway.client.ts, shop-service.client.ts
+  (planned) notification-worker/, scheduler/
+libs/
+  server-core/        config (zod), logger (pino), request context, RFC 7807 errors, pagination, auth guards,
+                      InternalHttpClient, tenant plugin, transactions, outbox schema + relay, RabbitMQ
+  shared/             money, contact, roles, time, units, event contracts — used by backend and Angular
 ```
-Rules: modules talk only through exported services or events, never through each other's models. Only `ledger` may write `ledger_entries` or change balances.
+Each feature folder: `schemas/ repositories/ services/ controllers/ dto.ts views.ts`.
+Rules: only repositories touch Mongoose models. Services never read another service's database; they call its `/internal` API or consume its events. Inside shop-service, only `LedgerService` writes `ledger_entries` or changes balances.
 
 ## 5. Angular Project Structure
 
