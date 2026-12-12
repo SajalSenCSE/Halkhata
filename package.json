@@ -1,0 +1,38 @@
+{
+  "name": "halkhata",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Halkhata - multi-tenant shop due management and digital ledger SaaS",
+  "license": "UNLICENSED",
+  "scripts": {
+    "dev:services": "docker compose up -d",
+    "build:shared": "npm run build -w @halkhata/shared",
+    "start:api": "npm run build:shared && npm run start:dev -w @halkhata/api",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "@nestjs/cli": "^11.0.24",
+    "@nestjs/testing": "^11.2.12",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^5.0.6",
+    "@types/jest": "^29.5.14",
+    "@types/node": "^24.19.5",
+    "@types/supertest": "^7.2.1",
+    "jest": "^29.7.0",
+    "pino-pretty": "^13.2.0",
+    "prettier": "^3.10.2",
+    "supertest": "^7.3.2",
+    "ts-jest": "^29.4.15",
+    "typescript": "~5.8.0"
+  },
+  "workspaces": [
+    "libs/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  }
+}
