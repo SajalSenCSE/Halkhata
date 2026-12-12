@@ -62,8 +62,12 @@ export class Shop {
   @Prop({ type: ShopSettingsSchema, default: () => ({}) }) settings!: ShopSettings;
   /** Prepaid SMS segments left (projection of sms_credit_entries; Phase 4). */
   @Prop({ default: 0, min: 0 }) smsCredits!: number;
-  /** Per-shop invoice counter, incremented inside the invoice transaction (Phase 2). */
+  /** Per-shop counters, incremented inside the creating transaction. */
   @Prop({ default: 0, min: 0 }) invoiceSeq!: number;
+  @Prop({ default: 0, min: 0 }) receiptSeq!: number;
+  /** Product categories: small and bounded, so embedded (cap enforced by CategoriesService). */
+  @Prop({ type: [{ name: { type: String, required: true, maxlength: 60 } }], default: [] })
+  categories!: { _id: Types.ObjectId; name: string }[];
 }
 
 export type ShopDoc = HydratedDocument<Shop>;

@@ -4,7 +4,7 @@ Halkhata is a digital due book (*baki khata*) for shops in Bangladesh. Shop owne
 
 It is a **multi-tenant SaaS**: many shops share one system, and each shop sees only its own data.
 
-> **Status:** Phase 1 (foundation) in progress. Done: backend skeleton, auth (OTP, login, refresh rotation), KYC, shops + tenant isolation. Commands marked 🚧 are not built yet.
+> **Status:** Backend for Phases 1–2 is done: auth, KYC, shops, customers, products, invoices (create / edit with revisions / void), the ledger, FIFO cash payments, adjustments, opening balances, credit limits and the daily dashboard. Next: the shop web app (Angular). Commands marked 🚧 are not built yet.
 > The full design (data model, workflows, security, roadmap) is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**. Read it before changing anything in the database or financial code.
 
 ---
@@ -115,8 +115,14 @@ apps/
       auth/                  OTP, register, login, refresh rotation, global auth guard
       users/                 profile, KYC (/me)
       shops/                 shops, members, ShopAccessGuard (tenant gate)
+      customers/             shop customers, opening balance, search, credit limit
+      catalog/               products (price history), categories, units
+      finance/               invoices, ledger, FIFO allocation, payments, adjustments, reconciliation
+      reports/               daily dashboard
+      platform/              idempotency keys, transactional outbox
       health/                /v1/health
-      (next: customers, catalog, sales, ledger, payments, disputes, notifications, billing…)
+      (next: disputes, notifications, billing, admin…)
+  api/test/                  integration tests (run against Halkhata_e2e database)
   worker/ 🚧                 RabbitMQ consumers (notifications, reports)
   admin-web/ shop-web/ customer-web/ 🚧   Angular apps
 libs/
@@ -216,7 +222,7 @@ These protect customer money and shop privacy. A pull request that breaks any of
 | Unit (all) | services, money math, tenant plugin, crypto | `npm test` |
 | Unit (one package) | | `npm test -w @halkhata/api` |
 | Type-check | | `npm run typecheck` |
-| Integration 🚧 | API + real MongoDB (transactions) | `npm run test:e2e -w @halkhata/api` |
+| Integration | API + real MongoDB (transactions); needs `docker compose up -d` | `npm run test:e2e -w @halkhata/api` |
 | End-to-end 🚧 | full user flows in the browser | |
 
 Must-have tests for financial code:
@@ -247,3 +253,21 @@ Must-have tests for financial code:
 | Docker commands fail with `dockerDesktopLinuxEngine` | Docker Desktop isn't running. Start it and wait until the engine is up |
 | Didn't receive an OTP | In development, look in the api terminal log |
 | Didn't receive an email | Open MailHog at http://localhost:8025 |
+
+## 11. API quick reference (v1)
+
+All shop routes need `Authorization: Bearer <accessToken>`. Money is integer **poisha** (`76000` = ৳760.00). Requests marked 💰 need an `Idempotency-Key` header (new UUID per submit).
+
+| Area | Endpoints |
+|---|---|
+| Auth | `POST /v1/auth/otp/request` · `/register` · `/login` · `/refresh` · `/logout` · `/password/reset` |
+| Me | `GET /v1/me` · `PATCH /v1/me/profile` · `PUT /v1/me/kyc` |
+| Shops | `POST /v1/shops` · `GET /v1/shops` · `GET/PATCH /v1/shops/:shopId` |
+| Customers | 💰`POST /customers` (with optional `openingBalance`) · `GET /customers?q=&hasDue=&sort=name\|balance\|recent` · `GET /customers/lookup?phone=` · `GET/PATCH /customers/:id` · `POST /customers/:id/status` |
+| Statement | `GET /customers/:id/ledger` · 💰`POST /customers/:id/adjustments` · `GET /customers/:id/reconcile` |
+| Products | `POST/GET /products` · `GET/PATCH/DELETE /products/:id` · `POST /products/:id/restore` · `GET/POST/PATCH/DELETE /categories` · `GET /v1/units` |
+| Invoices | 💰`POST /invoices` · `GET /invoices?customerId=&paymentStatus=&from=&to=` · `GET /invoices/:id` · `PUT /invoices/:id` (edit, needs `expectedRevision`) · `GET /invoices/:id/revisions` · `POST /invoices/:id/void` |
+| Payments | 💰`POST /payments` (cash) · `GET /payments` · `GET /payments/:id` · `POST /payments/:id/void` |
+| Reports | `GET /reports/dashboard` |
+
+(Paths after "Shops" are relative to `/v1/shops/:shopId`.) Lists return `{ data, page: { nextCursor, limit } }`; pass `cursor` to get the next page.

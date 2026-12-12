@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { parseEnv as parseDotEnv } from 'node:util';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 
@@ -42,13 +43,19 @@ export type Env = z.infer<typeof EnvSchema>;
 /** Injection token for the validated environment. */
 export const ENV = Symbol('ENV');
 
-/** Loads the nearest .env file (walking up from the working directory), if one exists. */
+/**
+ * Loads the nearest .env file (walking up from the working directory), if one exists.
+ * Variables already set in the real environment win over the file.
+ */
 export function loadDotEnv(startDir = process.cwd()): string | null {
   let dir = resolve(startDir);
   for (;;) {
     const candidate = join(dir, '.env');
     if (existsSync(candidate)) {
-      process.loadEnvFile(candidate);
+      const values = parseDotEnv(readFileSync(candidate, 'utf8'));
+      for (const [key, value] of Object.entries(values)) {
+        if (process.env[key] === undefined) process.env[key] = value;
+      }
       return candidate;
     }
     const parent = dirname(dir);

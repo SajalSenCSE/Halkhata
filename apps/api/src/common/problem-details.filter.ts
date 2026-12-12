@@ -29,12 +29,14 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     let code = 'INTERNAL_ERROR';
     let detail = 'Something went wrong. Please try again.';
     let errors: FieldError[] = [];
+    let details: Record<string, unknown> | undefined;
 
     if (exception instanceof DomainError) {
       status = exception.status;
       code = exception.code;
       detail = exception.message;
       errors = exception.errors;
+      details = exception.details;
     } else if (exception instanceof BadRequestException) {
       status = HttpStatus.BAD_REQUEST;
       code = 'VALIDATION_FAILED';
@@ -67,6 +69,7 @@ export class ProblemDetailsFilter implements ExceptionFilter {
         code,
         detail,
         errors,
+        ...(details ? { details } : {}),
         traceId,
       });
   }

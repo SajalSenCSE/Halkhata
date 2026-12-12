@@ -15,6 +15,8 @@ export class DomainError extends Error {
     message: string,
     readonly status: HttpStatus = HttpStatus.UNPROCESSABLE_ENTITY,
     readonly errors: FieldError[] = [],
+    /** Extra machine-readable data for the client, e.g. { limit, newBalance }. */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'DomainError';
